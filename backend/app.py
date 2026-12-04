@@ -119,7 +119,13 @@ def health_check():
     manager: SessionManager = app.state.session_manager
     compat = shared.compatibility_report
     return {
-        "status": "ok" if compat.get("model_loaded") and compat.get("self_test_passed") else "degraded",
+        "status": (
+            "ok"
+            if shared.face_detector is not None
+            and compat.get("model_loaded")
+            and compat.get("self_test_passed")
+            else "degraded"
+        ),
         "python_version": sys.version.split()[0],
         "opencv_version": cv2.__version__,
         "face_detector_loaded": shared.face_detector is not None,

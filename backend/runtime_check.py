@@ -1,18 +1,17 @@
 """
 backend/runtime_check.py
 ========================
-Verifies required native shared libraries (on Linux) and ML asset availability
-before Uvicorn binds the HTTP port.
+Verifies required native shared libraries (on Linux), libmediapipe.so linkage,
+model asset availability, and ML/MediaPipe initialization.
 """
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.util
-import os
 import platform
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict
 
 LINUX_REQUIRED_SHARED_LIBS = (
     ("GLESv2", "libGLESv2.so.2"),
@@ -66,6 +65,10 @@ def inspect_runtime_libraries() -> Dict[str, Any]:
 
 
 def verify_startup_environment() -> None:
+    """
+    Verifies required model files and Linux shared library linkage without
+    prematurely dlopen-ing libmediapipe.so outside MediaPipe's own bindings.
+    """
     project_root = Path(__file__).resolve().parent.parent
     required_assets = [
         project_root / "models" / "face_landmarker.task",
@@ -91,18 +94,6 @@ def verify_startup_environment() -> None:
                 "Ensure libgles2, libegl1, libgl1, and libglib2.0-0 are installed."
             )
 
-    if os.name == "posix":
-        import importlib.resources as resources
-
-        mp_lib = str(resources.files("mediapipe.tasks.c") / "libmediapipe.so")
-        ctypes.CDLL(mp_lib)
-        print(f"[runtime_check] Loaded MediaPipe C library: {mp_lib}")
-
-
-def verify_ml_and_linkage() -> None:
-    verify_startup_environment()
-
-    if platform.system() == "Linux":
         import importlib.resources as resources
         import subprocess
 
@@ -113,15 +104,30 @@ def verify_ml_and_linkage() -> None:
             raise OSError(f"Unresolved shared libraries for {mp_lib}: {missing}\n{ldd_output}")
         print(f"[runtime_check] ldd check passed for {mp_lib}")
 
+
+def verify_ml_and_linkage() -> None:
+    """
+    Runs shared-library verification followed by real MediaPipe FaceLandmarker
+    and Random Forest initialization + synthetic inference verification.
+    """
+    verify_startup_environment()
+
+    import numpy as np
     from backend.session_manager import SharedMLResources
 
     resources_obj = SharedMLResources()
     report = resources_obj.compatibility_report
     print(f"[runtime_check] SharedMLResources self-test: {report}")
+
     if resources_obj.face_detector is None:
         raise RuntimeError("FaceDetector failed to initialize.")
-    if not report.get("self_test_passed"):
+    if not report.get("model_loaded") or not report.get("self_test_passed"):
         raise RuntimeError(f"Model compatibility self-test failed: {report}")
+
+    # Exercise FaceLandmarker.detect() on a blank BGR frame to confirm CPU execution works end-to-end
+    probe_frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    faces = resources_obj.detect_faces(probe_frame)
+    print(f"[runtime_check] FaceLandmarker probe inference OK (faces={len(faces)})")
 
 
 if __name__ == "__main__":

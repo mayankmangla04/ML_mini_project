@@ -23,21 +23,23 @@ WORKDIR /app
 
 COPY backend/requirements.txt ./backend/requirements.txt
 
-# Install FastAPI + ML + MediaPipe dependencies, then replace GUI OpenCV
-# pulled by mediapipe with opencv-contrib-python-headless.
+# Install FastAPI + ML + pinned MediaPipe (0.10.35), then replace GUI OpenCV
+# cleanly with a single headless OpenCV package.
 RUN pip install --upgrade pip && \
     pip install -r backend/requirements.txt && \
-    pip uninstall -y opencv-contrib-python opencv-python || true && \
-    pip install --no-deps --force-reinstall opencv-contrib-python-headless
+    pip uninstall -y opencv-contrib-python opencv-python opencv-python-headless || true && \
+    pip install "opencv-contrib-python-headless>=4.5.0"
 
 COPY config/ ./config/
 COPY src/ ./src/
 COPY models/ ./models/
 COPY backend/ ./backend/
 
-# Build-time verification: verify libmediapipe.so has zero unresolved .so dependencies,
-# verify runtime shared libraries, and run the ML + MediaPipe startup self-test.
-RUN python -m backend.runtime_check --verify-ml
+# Build-time verification:
+# 1) Shared-library & libmediapipe.so ldd linkage check
+# 2) Real MediaPipe FaceLandmarker + Random Forest startup verification
+RUN python -m backend.runtime_check && \
+    python -m backend.runtime_check --verify-ml
 
 EXPOSE 8000
 
