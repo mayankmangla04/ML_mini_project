@@ -28,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from config.settings import TEMPORAL_WINDOW_SECONDS
 from backend.routes.geo_routes import router as geo_router
+from backend.runtime_check import inspect_runtime_libraries
 from backend.session_manager import SessionManager, SharedMLResources
 
 MAX_FRAME_BYTES = int(os.getenv("MAX_FRAME_BYTES", str(2 * 1024 * 1024)))  # 2 MB max upload
@@ -123,6 +124,7 @@ def health_check():
         "opencv_version": cv2.__version__,
         "face_detector_loaded": shared.face_detector is not None,
         "model_compatibility": compat,
+        "runtime_libraries": inspect_runtime_libraries(),
         "active_sessions": manager.active_session_count(),
     }
 

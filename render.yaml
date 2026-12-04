@@ -1,18 +1,12 @@
 services:
   - type: web
     name: driver-safety-api
-    runtime: python
+    runtime: docker
     plan: free
-    buildCommand: >-
-      pip install --upgrade pip &&
-      pip install -r backend/requirements.txt &&
-      pip uninstall -y opencv-contrib-python opencv-python &&
-      pip install --no-deps --force-reinstall opencv-contrib-python-headless
-    startCommand: uvicorn backend.app:app --host 0.0.0.0 --port $PORT
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
     healthCheckPath: /api/health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.8
       - key: ALLOWED_ORIGINS
         value: https://your-vercel-app.vercel.app,http://localhost:5173,http://127.0.0.1:5173
       - key: ALLOWED_ORIGIN_REGEX

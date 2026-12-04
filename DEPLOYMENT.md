@@ -15,8 +15,9 @@ This document explains how to deploy the **Driver Safety Platform** web applicat
 2. **Excluded from Git (`.gitignore`)**:
    - `.venv/`, `venv/`, `frontend/node_modules/`, `frontend/dist/`, `.env`, `.env.local`, datasets, logs.
 3. **Key Compatibility Notes**:
-   - `models/fatigue_binary_model.joblib` was trained with `scikit-learn==1.9.1`, which requires Python `>= 3.11`. Render is configured via `PYTHON_VERSION=3.12.8`.
-   - `mediapipe` installs `opencv-contrib-python` by default. `render.yaml` swaps it for `opencv-contrib-python-headless` so headless Linux containers do not fail on missing `libGL.so.1`.
+   - `models/fatigue_binary_model.joblib` was trained with `scikit-learn==1.9.1`, which requires Python `>= 3.11`. `backend/Dockerfile` pins `python:3.12.8-slim-bookworm`.
+   - `mediapipe` dynamically links against Linux OpenGL/GLib system libraries (`libGLESv2.so.2`, `libEGL.so.1`, `libGL.so.1`, `libglib-2.0.so.0`) inside `mediapipe/tasks/python/core/mediapipe_c_bindings.py`. Render's native Python runtime does not include `libGLESv2.so.2` or allow `apt-get`, so the backend uses `runtime: docker` with `backend/Dockerfile`, which installs `libgles2`, `libegl1`, `libgl1`, `libglib2.0-0`, and `libgomp1` before installing Python dependencies.
+   - `mediapipe` installs `opencv-contrib-python` by default. `backend/Dockerfile` swaps it for `opencv-contrib-python-headless` so headless Linux containers do not pull GUI X11 dependencies.
    - Browser webcam frames are captured client-side via `navigator.mediaDevices.getUserMedia()` and uploaded via HTTPS (`POST /api/monitor/frame`). The Render backend never calls `cv2.VideoCapture`.
 
 ---
@@ -36,22 +37,15 @@ git push origin main
 
 ## Step B–E: Deploy Backend to Render
 
-1. Log in to **Render** (`https://dashboard.render.com`) and click **New +** → **Web Service** (or **Blueprint** to load `render.yaml` automatically).
+1. Log in to **Render** (`https://dashboard.render.com`) and deploy via **New +** → **Blueprint** (recommended, reads `render.yaml` automatically) or **New +** → **Web Service**.
 2. Connect your GitHub repository: `mayankmangla04/ML_mini_project`.
-3. If configuring manually as a **Web Service**:
-   - **Runtime**: `Python 3`
-   - **Root Directory**: leave blank (repository root so `backend/` and `models/` are both accessible)
-   - **Build Command**:
-     ```bash
-     pip install --upgrade pip && pip install -r backend/requirements.txt && pip uninstall -y opencv-contrib-python opencv-python && pip install --force-reinstall opencv-contrib-python-headless
-     ```
-   - **Start Command**:
-     ```bash
-     uvicorn backend.app:app --host 0.0.0.0 --port $PORT
-     ```
+3. If configuring manually as a **Web Service** (or if migrating an earlier native Python service that failed with `libGLESv2.so.2` missing):
+   - **Language / Runtime**: `Docker`
+   - **Root Directory**: leave blank (repository root so `backend/`, `src/`, `config/`, and `models/` are all accessible)
+   - **Dockerfile Path**: `backend/Dockerfile`
+   - **Docker Context**: `.`
    - **Health Check Path**: `/api/health`
 4. Set **Environment Variables** on Render:
-   - `PYTHON_VERSION` = `3.12.8`
    - `ALLOWED_ORIGINS` = `http://localhost:5173,http://127.0.0.1:5173` *(update after Vercel deploy in Step I)*
    - `ALLOWED_ORIGIN_REGEX` = *(leave blank)*
    - `SESSION_TTL_SECONDS` = `1800`
