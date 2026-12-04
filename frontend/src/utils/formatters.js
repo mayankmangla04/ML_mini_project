@@ -66,15 +66,17 @@ export function buildRouteSignature(routeData) {
 }
 
 export const STOP_CATEGORY_OPTIONS = [
-  { id: "hotels", label: "Hotels" },
+  { id: "rest_areas", label: "Rest Areas" },
+  { id: "parking_areas", label: "Parking Areas" },
   { id: "petrol_pumps", label: "Petrol Pumps" },
+  { id: "hotels", label: "Hotels" },
   { id: "restaurants", label: "Restaurants" },
   { id: "convenience_stores", label: "Convenience Stores" },
-  { id: "rest_areas", label: "Rest Areas" },
 ];
 
 export const SORT_OPTIONS = [
   { id: "nearest", label: "Nearest" },
+  { id: "safe_priority", label: "Safe Rest Priority" },
   { id: "shortest_detour", label: "Shortest Detour" },
   { id: "cheapest", label: "Cheapest (Real Price Data Only)" },
   { id: "highest_rated", label: "Highest Rated (Real Ratings Only)" },

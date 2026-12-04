@@ -76,6 +76,12 @@ CATEGORY_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             ("node", "amenity", "resting_area"),
         ],
     },
+    "parking_areas": {
+        "label": "Parking Areas",
+        "tag_pairs": [
+            ("nw", "amenity", "parking"),
+        ],
+    },
 }
 
 CATEGORY_ALIASES = {
@@ -95,6 +101,18 @@ CATEGORY_ALIASES = {
     "rest_area": "rest_areas",
     "rest_areas": "rest_areas",
     "services": "rest_areas",
+    "parking": "parking_areas",
+    "parking_area": "parking_areas",
+    "parking_areas": "parking_areas",
+}
+
+SAFE_STOP_CATEGORY_PENALTY_KM = {
+    "rest_areas": 0.0,
+    "petrol_pumps": 0.35,
+    "parking_areas": 0.35,
+    "hotels": 0.6,
+    "restaurants": 0.75,
+    "convenience_stores": 1.1,
 }
 
 
@@ -315,6 +333,8 @@ def _classify_osm_element(tags: Dict[str, Any]) -> Optional[str]:
         return "convenience_stores"
     if highway in {"rest_area", "services"} or amenity == "resting_area":
         return "rest_areas"
+    if amenity == "parking" and str(tags.get("access", "")).strip().lower() != "private":
+        return "parking_areas"
     return None
 
 
@@ -353,6 +373,18 @@ def sort_places(
                 p["distance_from_route_km"],
             ),
         )
+
+    if mode == "safe_priority":
+        def _safe_score(place: Dict[str, Any]) -> Tuple[float, float]:
+            base_dist = (
+                place["distance_from_current_km"]
+                if has_current_position and place.get("distance_from_current_km") is not None
+                else place["distance_from_route_km"]
+            )
+            penalty = SAFE_STOP_CATEGORY_PENALTY_KM.get(place.get("category"), 1.0)
+            return (base_dist + penalty, base_dist)
+
+        return sorted(places, key=_safe_score)
 
     # Default: nearest (to current position if provided, else to route)
     if has_current_position:
@@ -527,7 +559,7 @@ class GeoService:
 
     async def find_stops_along_route(
         self,
-        route_coordinates: List[List[float]],
+        route_coordinates: Optional[List[List[float]]] = None,
         search_radius_km: float = 3.0,
         categories: Optional[List[str]] = None,
         current_lat: Optional[float] = None,
@@ -535,14 +567,34 @@ class GeoService:
         sort_by: str = "nearest",
         limit: int = 40,
     ) -> Dict[str, Any]:
-        if not route_coordinates or len(route_coordinates) < 2:
-            raise GeoValidationError("At least 2 route coordinates are required to search corridor stops.")
+        has_current = current_lat is not None and current_lon is not None
+        curr_coords: Optional[Tuple[float, float]] = None
+        if current_lat is not None or current_lon is not None:
+            if not has_current:
+                raise GeoValidationError("Both current_lat and current_lon must be provided together.")
+            curr_coords = validate_coordinates(current_lat, current_lon, "current_position")
 
-        validated_route: List[Tuple[float, float]] = []
-        for idx, pt in enumerate(route_coordinates):
-            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-                raise GeoValidationError(f"Route coordinate at index {idx} must be [lat, lon].")
-            validated_route.append(validate_coordinates(pt[0], pt[1], f"route[{idx}]"))
+        if route_coordinates is not None:
+            if len(route_coordinates) < 2:
+                raise GeoValidationError(
+                    "At least 2 route coordinates are required to search corridor stops."
+                )
+            validated_route: List[Tuple[float, float]] = []
+            for idx, pt in enumerate(route_coordinates):
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    raise GeoValidationError(f"Route coordinate at index {idx} must be [lat, lon].")
+                validated_route.append(validate_coordinates(pt[0], pt[1], f"route[{idx}]"))
+            search_mode = "corridor"
+            sampled_points = downsample_route(validated_route, max_points=6, min_spacing_km=25.0)
+            corridor_points = downsample_route(validated_route, max_points=45, min_spacing_km=3.0)
+        else:
+            if curr_coords is None:
+                raise GeoValidationError(
+                    "Provide either route_coordinates (at least 2 points) or current_position."
+                )
+            search_mode = "gps_nearby"
+            sampled_points = [curr_coords]
+            corridor_points = [curr_coords]
 
         try:
             radius_km = float(search_radius_km)
@@ -551,16 +603,7 @@ class GeoService:
         if not math.isfinite(radius_km) or radius_km <= 0.0 or radius_km > 25.0:
             raise GeoValidationError("search_radius_km must be > 0 and <= 25 km.")
 
-        has_current = current_lat is not None and current_lon is not None
-        curr_coords: Optional[Tuple[float, float]] = None
-        if current_lat is not None or current_lon is not None:
-            if not has_current:
-                raise GeoValidationError("Both current_lat and current_lon must be provided together.")
-            curr_coords = validate_coordinates(current_lat, current_lon, "current_position")
-
         selected_categories = normalize_categories(categories)
-        sampled_points = downsample_route(validated_route, max_points=6, min_spacing_km=25.0)
-        corridor_points = downsample_route(validated_route, max_points=45, min_spacing_km=3.0)
         radius_m = int(round(radius_km * 1000.0))
 
         cache_key = self._make_cache_key(
@@ -633,6 +676,7 @@ class GeoService:
         return {
             "count": len(capped),
             "total_found": len(sorted_places),
+            "search_mode": search_mode,
             "search_radius_km": radius_km,
             "categories": selected_categories,
             "sort_by": sort_by,
@@ -641,6 +685,7 @@ class GeoService:
             "comparable_price_count": comparable_price_count,
             "places": capped,
             "source": "overpass",
+            "data_disclaimer": "Locations are sourced from OpenStreetMap (Overpass API) and are not officially verified for real-time parking availability or safety.",
             "cached": was_cached,
         }
 
@@ -760,6 +805,8 @@ class GeoService:
                     "price_label": price_label,
                     "brand": tags.get("brand"),
                     "phone": tags.get("phone") or tags.get("contact:phone"),
+                    "source_label": "OpenStreetMap-listed",
+                    "verified": False,
                     "navigation_url": f"https://www.google.com/maps/dir/?api=1&destination={lat_f:.6f},{lon_f:.6f}",
                     "osm_url": f"https://www.openstreetmap.org/?mlat={lat_f:.6f}&mlon={lon_f:.6f}#map=16/{lat_f:.6f}/{lon_f:.6f}",
                 }

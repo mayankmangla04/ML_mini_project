@@ -166,6 +166,64 @@ def test_api_validation_and_upstream_failure():
             assert fail_stops.json()["detail"]["available"] is False
             assert fail_stops.json()["detail"]["service"] == "overpass"
 
+        # Single-GPS nearby stop query succeeds with mocked Overpass and respects safe_priority sorting
+        mock_overpass_resp = httpx.Response(
+            status_code=200,
+            json={
+                "elements": [
+                    {
+                        "type": "node",
+                        "id": 901,
+                        "lat": 27.495,
+                        "lon": 77.674,
+                        "tags": {"amenity": "fuel", "name": "NH Highway Fuel"},
+                    },
+                    {
+                        "type": "node",
+                        "id": 902,
+                        "lat": 27.496,
+                        "lon": 77.675,
+                        "tags": {"highway": "rest_area", "name": "Yamuna Rest Area"},
+                    },
+                    {
+                        "type": "node",
+                        "id": 903,
+                        "lat": 27.494,
+                        "lon": 77.673,
+                        "tags": {"amenity": "parking", "name": "Public Truck Layby"},
+                    },
+                    {
+                        "type": "node",
+                        "id": 904,
+                        "lat": 27.494,
+                        "lon": 77.673,
+                        "tags": {"amenity": "parking", "access": "private", "name": "Private Lot"},
+                    },
+                ]
+            },
+        )
+        with patch("httpx.AsyncClient.post", return_value=mock_overpass_resp):
+            gps_stops = client.post(
+                "/api/geo/stops",
+                json={
+                    "current_position": {"lat": 27.4924, "lon": 77.6737},
+                    "search_radius_km": 5.0,
+                    "categories": ["rest_areas", "parking_areas", "petrol_pumps"],
+                    "sort_by": "safe_priority",
+                    "limit": 10,
+                },
+            )
+            assert gps_stops.status_code == 200, gps_stops.text
+            gdata = gps_stops.json()
+            assert gdata["search_mode"] == "gps_nearby"
+            names = [p["name"] for p in gdata["places"]]
+            assert "Yamuna Rest Area" in names
+            assert "Public Truck Layby" in names
+            assert "Private Lot" not in names  # private parking excluded
+            assert gdata["places"][0]["source_label"] == "OpenStreetMap-listed"
+            assert gdata["places"][0]["verified"] is False
+            assert gdata["places"][0]["distance_from_current_km"] is not None
+
 
 def test_live_mathura_to_new_delhi():
     geo_service.cache._store.clear()

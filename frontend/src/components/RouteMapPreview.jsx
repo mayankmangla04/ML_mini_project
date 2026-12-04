@@ -10,6 +10,7 @@ export const CATEGORY_PIN_META = {
   restaurants: { color: "#10b981", code: "R", label: "Restaurants" },
   convenience_stores: { color: "#38bdf8", code: "C", label: "Convenience" },
   rest_areas: { color: "#14b8a6", code: "P", label: "Rest Areas" },
+  parking_areas: { color: "#a78bfa", code: "PK", label: "Parking Areas" },
 };
 
 function createPinIcon(colorHex, labelText = "", highlighted = false) {
@@ -23,8 +24,17 @@ function createPinIcon(colorHex, labelText = "", highlighted = false) {
   });
 }
 
-function MapController({ coordinates, origin, destination, focusedStop, fitTrigger }) {
+function MapController({
+  coordinates,
+  origin,
+  destination,
+  currentPosition,
+  stops,
+  focusedStop,
+  fitTrigger,
+}) {
   const map = useMap();
+  const hasCenteredGpsRef = useRef(false);
 
   useEffect(() => {
     if (coordinates && coordinates.length > 1) {
@@ -38,8 +48,22 @@ function MapController({ coordinates, origin, destination, focusedStop, fitTrigg
         ]),
         { padding: [40, 40] }
       );
+    } else if (currentPosition && stops && stops.length > 0) {
+      const pts = [[currentPosition.lat, currentPosition.lon]];
+      for (const s of stops.slice(0, 8)) {
+        if (Number.isFinite(s.lat) && Number.isFinite(s.lon)) {
+          pts.push([s.lat, s.lon]);
+        }
+      }
+      map.fitBounds(L.latLngBounds(pts), { padding: [36, 36], maxZoom: 14 });
+      hasCenteredGpsRef.current = true;
+    } else if (currentPosition) {
+      if (!hasCenteredGpsRef.current || fitTrigger > 0) {
+        map.setView([currentPosition.lat, currentPosition.lon], 13);
+        hasCenteredGpsRef.current = true;
+      }
     }
-  }, [map, coordinates, origin, destination, fitTrigger]);
+  }, [map, coordinates, origin, destination, currentPosition, stops, fitTrigger]);
 
   useEffect(() => {
     if (focusedStop && Number.isFinite(focusedStop.lat) && Number.isFinite(focusedStop.lon)) {
@@ -93,7 +117,11 @@ export default function RouteMapPreview({
     }
   }, [focusedStopId]);
 
-  const defaultCenter = origin ? [origin.lat, origin.lon] : [28.05, 77.45];
+  const defaultCenter = origin
+    ? [origin.lat, origin.lon]
+    : currentPosition
+    ? [currentPosition.lat, currentPosition.lon]
+    : [28.05, 77.45];
 
   return (
     <div className="overflow-hidden rounded-xl border border-slate-800 bg-navy-900">
@@ -117,22 +145,26 @@ export default function RouteMapPreview({
           </div>
         )}
 
-        {/* Fit Route to Screen Button */}
-        {(routeCoordinates.length > 1 || (origin && destination)) && (
+        {/* Fit Route / Center GPS Button */}
+        {(routeCoordinates.length > 1 || (origin && destination) || currentPosition) && (
           <button
             type="button"
             onClick={() => setFitTrigger((c) => c + 1)}
-            title="Fit route to screen"
+            title={
+              routeCoordinates.length > 1 || (origin && destination)
+                ? "Fit route to screen"
+                : "Center on GPS & nearby stops"
+            }
             className="absolute right-3 top-3 z-[400] inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-navy-950/90 px-2.5 py-1.5 text-xs font-medium text-slate-200 shadow-lg backdrop-blur hover:border-teal-500/50 hover:text-teal-200"
           >
             <Maximize2 className="h-3.5 w-3.5 text-teal-400" />
-            Fit Route
+            {routeCoordinates.length > 1 || (origin && destination) ? "Fit Route" : "Center Map"}
           </button>
         )}
 
         <MapContainer
           center={defaultCenter}
-          zoom={7}
+          zoom={currentPosition && !origin ? 13 : 7}
           scrollWheelZoom={true}
           className="h-full w-full"
         >
@@ -145,6 +177,8 @@ export default function RouteMapPreview({
             coordinates={routeCoordinates}
             origin={origin}
             destination={destination}
+            currentPosition={currentPosition}
+            stops={stops}
             focusedStop={focusedStop}
             fitTrigger={fitTrigger}
           />
@@ -212,6 +246,9 @@ export default function RouteMapPreview({
                         From GPS: {formatDistanceKm(stop.distance_from_current_km)}
                       </div>
                     )}
+                    <div className="text-[10px] text-slate-400">
+                      {stop.source_label || "OpenStreetMap-listed"}
+                    </div>
                     {stop.opening_hours && (
                       <div className="text-[11px] text-slate-300">Hours: {stop.opening_hours}</div>
                     )}

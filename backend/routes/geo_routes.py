@@ -32,7 +32,7 @@ class RouteRequest(BaseModel):
 
 
 class StopsRequest(BaseModel):
-    route_coordinates: List[List[float]]
+    route_coordinates: Optional[List[List[float]]] = None
     search_radius_km: float = Field(default=3.0, gt=0.0, le=25.0)
     categories: Optional[List[str]] = None
     current_position: Optional[CoordinatesModel] = None

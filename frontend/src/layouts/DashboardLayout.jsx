@@ -91,6 +91,12 @@ export default function DashboardLayout({ children }) {
     warning?.emergency_started_at || telemetry?.timestamp
   );
 
+  const effectiveDriverStatusLabel = isCritical
+    ? "CRITICAL: HIGH DROWSINESS"
+    : monitoringState.active
+    ? `Driver: ${warningState || "ACTIVE"}`
+    : "Monitoring Idle";
+
   const SidebarContent = (
     <div className="flex h-full flex-col justify-between">
       <div>
@@ -233,13 +239,7 @@ export default function DashboardLayout({ children }) {
 
           <div className="flex items-center gap-2">
             <StatusBadge
-              label={
-                isCritical
-                  ? "CRITICAL: HIGH DROWSINESS"
-                  : monitoringState.active
-                  ? `Driver: ${warningState || "ACTIVE"}`
-                  : "Monitoring Idle"
-              }
+              label={effectiveDriverStatusLabel}
               tone={driverTone}
               dot
             />
@@ -279,6 +279,9 @@ export default function DashboardLayout({ children }) {
                   <p className="mt-1 font-mono text-[11px] text-rose-200/90">
                     Drowsiness Prob: {drowsyProbText} | PERCLOS: {perclosText} | Triggered:{" "}
                     {emergencyTimestampText}
+                    {warning?.recovery_in_progress
+                      ? ` | Recovery Gate: ${warning.recovery_elapsed_seconds}s / ${warning.recovery_required_seconds}s`
+                      : ""}
                   </p>
                 </div>
               </div>

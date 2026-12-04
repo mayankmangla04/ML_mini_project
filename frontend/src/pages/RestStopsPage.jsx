@@ -17,6 +17,7 @@ import {
   Tag,
 } from "lucide-react";
 import { usePlatform } from "../context/PlatformContext";
+import NearbySafeStopsPanel from "../components/NearbySafeStopsPanel";
 import RouteMapPreview from "../components/RouteMapPreview";
 import StatusBadge from "../components/StatusBadge";
 import EmptyState from "../components/EmptyState";
@@ -78,6 +79,8 @@ export default function RestStopsPage() {
     stopsState,
     setStopsState,
     loadStopsForRoute,
+    monitoringState,
+    gpsStopsState,
   } = usePlatform();
 
   const [selectedCategories, setSelectedCategories] = useState(
@@ -205,18 +208,29 @@ export default function RestStopsPage() {
       {geoStatus && <p className="font-mono text-xs text-slate-400">{geoStatus}</p>}
 
       {!routeState.data ? (
-        <EmptyState
-          title="Route required before searching stops"
-          description="Plan a route between your source and destination in Journey Planner so we can query roadside stops along your exact corridor."
-          action={
-            <Link
-              to="/journey"
-              className="inline-flex items-center gap-2 rounded-lg bg-teal-500 px-4 py-2 text-xs font-semibold text-navy-950 hover:bg-teal-400"
-            >
-              Go to Journey Planner
-            </Link>
-          }
-        />
+        <div className="space-y-6">
+          <NearbySafeStopsPanel
+            warningLevel={
+              monitoringState.telemetry?.warning?.severity === "CRITICAL"
+                ? "CRITICAL"
+                : monitoringState.active
+                ? monitoringState.telemetry?.warning?.state || "NORMAL"
+                : "IDLE"
+            }
+          />
+          <EmptyState
+            title="Plan a full route for corridor-wide rest stops"
+            description="To search stops along an entire origin-to-destination highway corridor (instead of just around your GPS location), calculate a route in Journey Planner."
+            action={
+              <Link
+                to="/journey"
+                className="inline-flex items-center gap-2 rounded-lg bg-teal-500 px-4 py-2 text-xs font-semibold text-navy-950 hover:bg-teal-400"
+              >
+                Go to Journey Planner
+              </Link>
+            }
+          />
+        </div>
       ) : (
         <>
           {/* Filter, Radius, Search & View Controls */}
@@ -505,7 +519,7 @@ export default function RestStopsPage() {
                       ...routeState.data.destination,
                       display_name: routeState.data.destinationLabel,
                     }}
-                    currentPosition={currentPosition}
+                    currentPosition={currentPosition || gpsStopsState.position}
                     stops={filteredAndSortedPlaces}
                     distanceKm={routeState.data.distance_km}
                     durationMinutes={routeState.data.duration_minutes}

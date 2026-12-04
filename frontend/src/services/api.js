@@ -72,7 +72,7 @@ export async function calculateRoute(origin, destination) {
 }
 
 export async function fetchRecommendedStops({
-  routeCoordinates,
+  routeCoordinates = null,
   searchRadiusKm = 3.0,
   categories = null,
   currentPosition = null,

@@ -20,6 +20,12 @@ import {
   triggerWarningChime,
   unlockAudioAlert,
 } from "../utils/audioAlert";
+import {
+  DEFAULT_GPS_STOP_THROTTLE,
+  GPS_SAFE_STOP_CATEGORIES,
+  mapGeolocationError,
+  shouldFetchNearbyStops,
+} from "../utils/gpsStops";
 
 const STORAGE_KEY = "driveguard_platform_v1";
 const TARGET_FRAME_INTERVAL_MS = 145; // ~6.9 FPS max, serialized so requests never overlap
@@ -118,6 +124,21 @@ export function PlatformProvider({ children }) {
     fps: 0,
   });
 
+  // Opt-in live GPS nearby rest-stop state (never persisted to localStorage)
+  const [gpsStopsState, setGpsStopsState] = useState({
+    optIn: false,
+    watching: false,
+    permissionState: "idle", // "idle" | "requesting" | "granted" | "denied" | "unavailable" | "error"
+    error: null,
+    position: null,
+    loading: false,
+    stopsError: null,
+    data: null,
+    lastFetchedAtMs: 0,
+    lastFetchedPosition: null,
+    searchRadiusKm: DEFAULT_GPS_STOP_THROTTLE.searchRadiusKm,
+  });
+
   // Refs shared across route changes so monitoring & emergency warnings persist across pages
   const videoElRef = useRef(null);
   const overlayCanvasElRef = useRef(null);
@@ -132,6 +153,17 @@ export function PlatformProvider({ children }) {
   const consecutiveErrorsRef = useRef(0);
   const sessionBusyRef = useRef(false);
   const latestTelemetryRef = useRef(null);
+
+  // Refs for GPS watchPosition & Overpass request throttling
+  const gpsOptInRef = useRef(false);
+  const gpsWatchIdRef = useRef(null);
+  const gpsPositionRef = useRef(null);
+  const gpsLastFetchPosRef = useRef(null);
+  const gpsLastFetchAtRef = useRef(0);
+  const gpsFetchingRef = useRef(false);
+  const gpsLastWarningLevelRef = useRef("NORMAL");
+  const gpsHasLoadedRef = useRef(false);
+  const gpsRadiusRef = useRef(DEFAULT_GPS_STOP_THROTTLE.searchRadiusKm);
 
   useEffect(() => {
     audioEnabledRef.current = monitoringState.audioEnabled;
@@ -260,6 +292,203 @@ export function PlatformProvider({ children }) {
     return { blocked: false };
   }, []);
 
+  const clearGpsWatch = useCallback(() => {
+    if (gpsWatchIdRef.current !== null && typeof navigator !== "undefined" && navigator.geolocation) {
+      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      gpsWatchIdRef.current = null;
+    }
+  }, []);
+
+  const fetchNearbyGpsStops = useCallback(async (position, { radiusKm, force = false } = {}) => {
+    if (!position || !Number.isFinite(position.lat) || !Number.isFinite(position.lon)) {
+      return null;
+    }
+    if (gpsFetchingRef.current) {
+      return null;
+    }
+    if (!force && !gpsOptInRef.current) {
+      return null;
+    }
+
+    const effectiveRadius = Number(radiusKm ?? gpsRadiusRef.current ?? DEFAULT_GPS_STOP_THROTTLE.searchRadiusKm);
+    gpsFetchingRef.current = true;
+    setGpsStopsState((prev) => ({ ...prev, loading: true, stopsError: null }));
+
+    try {
+      const data = await fetchRecommendedStops({
+        routeCoordinates: null,
+        searchRadiusKm: effectiveRadius,
+        categories: GPS_SAFE_STOP_CATEGORIES,
+        currentPosition: { lat: position.lat, lon: position.lon },
+        sortBy: "safe_priority",
+        limit: 15,
+      });
+
+      const nowMs = Date.now();
+      gpsLastFetchPosRef.current = { lat: position.lat, lon: position.lon };
+      gpsLastFetchAtRef.current = nowMs;
+      gpsHasLoadedRef.current = true;
+
+      setGpsStopsState((prev) => ({
+        ...prev,
+        loading: false,
+        stopsError: null,
+        data,
+        lastFetchedAtMs: nowMs,
+        lastFetchedPosition: { lat: position.lat, lon: position.lon },
+        searchRadiusKm: effectiveRadius,
+      }));
+      return data;
+    } catch (err) {
+      setGpsStopsState((prev) => ({
+        ...prev,
+        loading: false,
+        stopsError: err?.message || "Unable to fetch nearby safe stops from Overpass.",
+      }));
+      return null;
+    } finally {
+      gpsFetchingRef.current = false;
+    }
+  }, []);
+
+  const disableGpsRestStops = useCallback(() => {
+    gpsOptInRef.current = false;
+    clearGpsWatch();
+    gpsPositionRef.current = null;
+    gpsLastFetchPosRef.current = null;
+    gpsLastFetchAtRef.current = 0;
+    gpsHasLoadedRef.current = false;
+    gpsLastWarningLevelRef.current = "NORMAL";
+
+    setGpsStopsState((prev) => ({
+      ...prev,
+      optIn: false,
+      watching: false,
+      permissionState: prev.permissionState === "denied" ? "denied" : "idle",
+      position: null,
+      loading: false,
+      stopsError: null,
+      data: null,
+      lastFetchedAtMs: 0,
+      lastFetchedPosition: null,
+    }));
+  }, [clearGpsWatch]);
+
+  const enableGpsRestStops = useCallback(() => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      gpsOptInRef.current = false;
+      setGpsStopsState((prev) => ({
+        ...prev,
+        optIn: false,
+        watching: false,
+        permissionState: "unavailable",
+        error: "Browser geolocation is not supported on this device.",
+      }));
+      return;
+    }
+
+    clearGpsWatch();
+    gpsOptInRef.current = true;
+    setGpsStopsState((prev) => ({
+      ...prev,
+      optIn: true,
+      watching: true,
+      permissionState: "requesting",
+      error: null,
+      stopsError: null,
+    }));
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (!gpsOptInRef.current) return;
+        const nextPos = {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          accuracyMeters: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+          timestampMs: pos.timestamp || Date.now(),
+        };
+        gpsPositionRef.current = nextPos;
+        setGpsStopsState((prev) => ({
+          ...prev,
+          optIn: true,
+          watching: true,
+          permissionState: "granted",
+          error: null,
+          position: nextPos,
+        }));
+
+        const currentWarn = latestTelemetryRef.current?.warning;
+        const warnLevel =
+          currentWarn?.severity === "CRITICAL"
+            ? "CRITICAL"
+            : currentWarn?.state || "NORMAL";
+        const decision = shouldFetchNearbyStops({
+          nextPosition: nextPos,
+          lastFetchPosition: gpsLastFetchPosRef.current,
+          lastFetchAtMs: gpsLastFetchAtRef.current,
+          nowMs: Date.now(),
+          warningLevel: warnLevel,
+          lastWarningLevel: gpsLastWarningLevelRef.current,
+          hasLoadedOnce: gpsHasLoadedRef.current,
+          loading: gpsFetchingRef.current,
+        });
+        if (decision.shouldFetch) {
+          fetchNearbyGpsStops(nextPos, { radiusKm: gpsRadiusRef.current });
+        }
+      },
+      (err) => {
+        const mapped = mapGeolocationError(err);
+        if (err?.code === 1) {
+          gpsOptInRef.current = false;
+          clearGpsWatch();
+          setGpsStopsState((prev) => ({
+            ...prev,
+            optIn: false,
+            watching: false,
+            permissionState: "denied",
+            error: mapped.message,
+            position: null,
+          }));
+        } else {
+          setGpsStopsState((prev) => ({
+            ...prev,
+            permissionState: err?.code === 2 ? "unavailable" : "error",
+            error: mapped.message,
+          }));
+        }
+      },
+      {
+        enableHighAccuracy: false,
+        maximumAge: 30000,
+        timeout: 10000,
+      }
+    );
+
+    gpsWatchIdRef.current = watchId;
+  }, [clearGpsWatch, fetchNearbyGpsStops]);
+
+  const refreshNearbyStopsNow = useCallback(async () => {
+    if (gpsPositionRef.current) {
+      return fetchNearbyGpsStops(gpsPositionRef.current, {
+        radiusKm: gpsRadiusRef.current,
+        force: true,
+      });
+    }
+    return null;
+  }, [fetchNearbyGpsStops]);
+
+  const setGpsSearchRadiusKm = useCallback(
+    (nextRadiusKm) => {
+      const parsed = Math.max(1, Math.min(25, Number(nextRadiusKm) || 5));
+      gpsRadiusRef.current = parsed;
+      setGpsStopsState((prev) => ({ ...prev, searchRadiusKm: parsed }));
+      if (gpsOptInRef.current && gpsPositionRef.current) {
+        fetchNearbyGpsStops(gpsPositionRef.current, { radiusKm: parsed, force: true });
+      }
+    },
+    [fetchNearbyGpsStops]
+  );
+
   const stopMonitoring = useCallback(
     async (customError = null) => {
       isStreamingRef.current = false;
@@ -290,6 +519,7 @@ export function PlatformProvider({ children }) {
 
       clearOverlayCanvas();
       resetAudioCooldown();
+      disableGpsRestStops();
       clientFrameTimesRef.current = [];
       consecutiveErrorsRef.current = 0;
 
@@ -315,13 +545,14 @@ export function PlatformProvider({ children }) {
         }
       }
     },
-    [clearOverlayCanvas]
+    [clearOverlayCanvas, disableGpsRestStops]
   );
 
-  // Stop camera tracks & emergency alarms cleanly on browser unload or full app unmount
+  // Stop camera tracks, GPS watch & emergency alarms cleanly on browser unload or full app unmount
   useEffect(() => {
     const handlePageExit = () => {
       stopEmergencyAlarm();
+      clearGpsWatch();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => {
           track.onended = null;
@@ -337,7 +568,7 @@ export function PlatformProvider({ children }) {
       window.removeEventListener("beforeunload", handlePageExit);
       stopMonitoring(null);
     };
-  }, [stopMonitoring]);
+  }, [clearGpsWatch, stopMonitoring]);
 
   const scheduleNextFrame = useCallback(
     (delayMs) => {
@@ -407,6 +638,27 @@ export function PlatformProvider({ children }) {
           drawFaceOverlay(telemetry);
           const audioSync = syncWarningAudio(telemetry?.warning);
           const audioStatus = getAudioPlaybackState();
+
+          const warnLevel =
+            telemetry?.warning?.severity === "CRITICAL"
+              ? "CRITICAL"
+              : telemetry?.warning?.state || "NORMAL";
+          if (gpsOptInRef.current && gpsPositionRef.current) {
+            const decision = shouldFetchNearbyStops({
+              nextPosition: gpsPositionRef.current,
+              lastFetchPosition: gpsLastFetchPosRef.current,
+              lastFetchAtMs: gpsLastFetchAtRef.current,
+              nowMs: Date.now(),
+              warningLevel: warnLevel,
+              lastWarningLevel: gpsLastWarningLevelRef.current,
+              hasLoadedOnce: gpsHasLoadedRef.current,
+              loading: gpsFetchingRef.current,
+            });
+            if (decision.shouldFetch) {
+              fetchNearbyGpsStops(gpsPositionRef.current, { radiusKm: gpsRadiusRef.current });
+            }
+          }
+          gpsLastWarningLevelRef.current = warnLevel;
 
           setMonitoringState((prev) => {
             const nextHistory = [...prev.history];
@@ -890,6 +1142,11 @@ export function PlatformProvider({ children }) {
         toggleMonitoringAudio,
         enableAudioAlertGesture,
         acknowledgeEmergencyAlarm,
+        gpsStopsState,
+        enableGpsRestStops,
+        disableGpsRestStops,
+        refreshNearbyStopsNow,
+        setGpsSearchRadiusKm,
       }}
     >
       {children}

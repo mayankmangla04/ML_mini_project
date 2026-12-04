@@ -37,6 +37,7 @@ export default function DashboardPage() {
     stopsState,
     budgetInputs,
     monitoringState,
+    gpsStopsState,
   } = usePlatform();
 
   const [quickError, setQuickError] = useState(null);
@@ -78,6 +79,7 @@ export default function DashboardPage() {
   const currentRouteSig = buildRouteSignature(routeState.data);
   const activeStops =
     stopsState.data && stopsState.routeSignature === currentRouteSig ? stopsState.data : null;
+  const nearestGpsStop = gpsStopsState.data?.places?.[0] || null;
 
   return (
     <div className="space-y-6">
@@ -258,6 +260,18 @@ export default function DashboardPage() {
                     : health.loading
                     ? "Checking..."
                     : "Unavailable"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-navy-950/70 px-3 py-2.5 text-xs">
+                <span className="text-slate-400">GPS Rest Stop Watch</span>
+                <span className="font-mono font-medium text-slate-200">
+                  {gpsStopsState.optIn
+                    ? nearestGpsStop
+                      ? `${nearestGpsStop.name} (${formatDistanceKm(nearestGpsStop.distance_from_current_km)})`
+                      : gpsStopsState.position
+                      ? "Searching nearby..."
+                      : "Waiting for GPS fix"
+                    : "Opt-in on Live Monitor"}
                 </span>
               </div>
             </div>

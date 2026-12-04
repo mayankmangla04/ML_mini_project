@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { usePlatform } from "../context/PlatformContext";
 import MetricCard from "../components/MetricCard";
+import NearbySafeStopsPanel from "../components/NearbySafeStopsPanel";
 import StatusBadge from "../components/StatusBadge";
 import TelemetryTrendChart from "../components/TelemetryTrendChart";
 import { formatMetricNumber } from "../utils/formatters";
@@ -101,7 +102,9 @@ export default function LiveMonitoringPage() {
     ? `CRITICAL — Alarm Acknowledged (Re-alert in ${warning.ack_cooldown_remaining_seconds}s)`
     : monitoringState.audioBlocked
     ? "CRITICAL — Visual Warning Active (Click Enable Audio for Siren)"
-    : "CRITICAL — Emergency Alarm Active";
+    : warning?.recovery_in_progress
+    ? `CRITICAL (Siren Active) — Sustained Recovery: ${warning.recovery_elapsed_seconds}s / ${warning.recovery_required_seconds}s`
+    : "CRITICAL — Emergency Siren Active";
 
   const effectiveFps = monitoringState.active
     ? telemetry?.processing_fps || monitoringState.fps || 0
@@ -169,6 +172,11 @@ export default function LiveMonitoringPage() {
                 <p className="max-w-2xl text-sm text-rose-100">
                   Pull over at the nearest safe, designated stopping location. Do not continue driving while drowsy.
                 </p>
+                {warning?.recovery_in_progress && (
+                  <p className="text-xs font-semibold text-amber-200">
+                    Alert recovery detected — maintaining critical warning until sustained recovery completes ({warning.recovery_elapsed_seconds}s / {warning.recovery_required_seconds}s).
+                  </p>
+                )}
               </div>
             </div>
 
@@ -383,6 +391,17 @@ export default function LiveMonitoringPage() {
           {monitoringState.cameraError || monitoringState.error}
         </div>
       )}
+
+      {/* Tiered Automatic GPS Nearby Safe Rest Stop Recommendations */}
+      <NearbySafeStopsPanel
+        warningLevel={
+          isCritical
+            ? "CRITICAL"
+            : monitoringState.active
+            ? warning?.state || "NORMAL"
+            : "IDLE"
+        }
+      />
 
       {/* Webcam + Live Bounding Box Overlay + Classifier Telemetry */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

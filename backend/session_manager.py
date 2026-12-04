@@ -31,7 +31,7 @@ from src.model_predictor import ModelPredictor
 from src.temporal_monitor import TemporalMonitor
 from src.warning_manager import WarningManager
 
-# Configurable Emergency High-Drowsiness Trigger Policy (can be overridden via env vars)
+# Configurable Emergency High-Drowsiness Trigger & Sustained Recovery Policy (env-overridable)
 EMERGENCY_DROWSY_PROB_THRESHOLD = float(os.getenv("EMERGENCY_DROWSY_PROB_THRESHOLD", "80.0"))
 EMERGENCY_PERCLOS_THRESHOLD = float(os.getenv("EMERGENCY_PERCLOS_THRESHOLD", "45.0"))
 EMERGENCY_EYE_CLOSE_SECONDS = float(os.getenv("EMERGENCY_EYE_CLOSE_SECONDS", "2.5"))
@@ -39,6 +39,11 @@ EMERGENCY_SUSTAINED_SECONDS = float(os.getenv("EMERGENCY_SUSTAINED_SECONDS", "2.
 EMERGENCY_WARNING_ESCALATION_SECONDS = float(os.getenv("EMERGENCY_WARNING_ESCALATION_SECONDS", "5.0"))
 EMERGENCY_MIN_OBSERVATIONS = int(os.getenv("EMERGENCY_MIN_OBSERVATIONS", "5"))
 EMERGENCY_ACK_COOLDOWN_SECONDS = float(os.getenv("EMERGENCY_ACK_COOLDOWN_SECONDS", "15.0"))
+EMERGENCY_RECOVERY_SECONDS = float(os.getenv("EMERGENCY_RECOVERY_SECONDS", "12.0"))
+RECOVERY_DROWSY_PROB_THRESHOLD = float(os.getenv("RECOVERY_DROWSY_PROB_THRESHOLD", "45.0"))
+RECOVERY_PERCLOS_THRESHOLD = float(os.getenv("RECOVERY_PERCLOS_THRESHOLD", "20.0"))
+RECOVERY_MAX_EYE_CLOSE_SECONDS = float(os.getenv("RECOVERY_MAX_EYE_CLOSE_SECONDS", "0.25"))
+RECOVERY_MAX_HEAD_DEV_SECONDS = float(os.getenv("RECOVERY_MAX_HEAD_DEV_SECONDS", "1.0"))
 
 
 def get_default_emergency_policy() -> Dict[str, Any]:
@@ -50,6 +55,11 @@ def get_default_emergency_policy() -> Dict[str, Any]:
         "warning_escalation_seconds": EMERGENCY_WARNING_ESCALATION_SECONDS,
         "min_observations": EMERGENCY_MIN_OBSERVATIONS,
         "ack_cooldown_seconds": EMERGENCY_ACK_COOLDOWN_SECONDS,
+        "recovery_seconds": EMERGENCY_RECOVERY_SECONDS,
+        "recovery_drowsy_prob_threshold": RECOVERY_DROWSY_PROB_THRESHOLD,
+        "recovery_perclos_threshold": RECOVERY_PERCLOS_THRESHOLD,
+        "recovery_max_eye_close_seconds": RECOVERY_MAX_EYE_CLOSE_SECONDS,
+        "recovery_max_head_dev_seconds": RECOVERY_MAX_HEAD_DEV_SECONDS,
     }
 
 
@@ -72,6 +82,7 @@ class WebWarningManager(WarningManager):
         self._high_drowsy_since_mono: Optional[float] = None
         self._high_perclos_since_mono: Optional[float] = None
         self._warning_since_mono: Optional[float] = None
+        self._recovery_started_mono: Optional[float] = None
 
         self.severity: str = "UNAVAILABLE"
         self.emergency_active: bool = False
@@ -80,6 +91,9 @@ class WebWarningManager(WarningManager):
         self.emergency_started_at: Optional[float] = None
         self.emergency_duration_seconds: float = 0.0
         self.sustained_drowsy_seconds: float = 0.0
+        self.recovery_in_progress: bool = False
+        self.recovery_elapsed_seconds: float = 0.0
+        self.recovery_remaining_seconds: float = 0.0
         self.acknowledged_until_mono: Optional[float] = None
         self.acknowledged_at: Optional[float] = None
         self.ack_cooldown_remaining_seconds: float = 0.0
@@ -92,12 +106,16 @@ class WebWarningManager(WarningManager):
         self._high_drowsy_since_mono = None
         self._high_perclos_since_mono = None
         self._warning_since_mono = None
+        self._recovery_started_mono = None
         self.emergency_active = False
         self.emergency_reason = None
         self.emergency_started_mono = None
         self.emergency_started_at = None
         self.emergency_duration_seconds = 0.0
         self.sustained_drowsy_seconds = 0.0
+        self.recovery_in_progress = False
+        self.recovery_elapsed_seconds = 0.0
+        self.recovery_remaining_seconds = 0.0
         self.acknowledged_until_mono = None
         self.acknowledged_at = None
         self.ack_cooldown_remaining_seconds = 0.0
@@ -128,6 +146,10 @@ class WebWarningManager(WarningManager):
                 "emergency_started_at": None,
                 "emergency_duration_seconds": 0.0,
                 "sustained_drowsy_seconds": 0.0,
+                "recovery_in_progress": False,
+                "recovery_elapsed_seconds": 0.0,
+                "recovery_required_seconds": float(self.policy["recovery_seconds"]),
+                "recovery_remaining_seconds": 0.0,
                 "acknowledged": False,
                 "acknowledged_at": None,
                 "ack_cooldown_seconds": float(self.policy["ack_cooldown_seconds"]),
@@ -140,8 +162,10 @@ class WebWarningManager(WarningManager):
         smoothed_prob_drowsy = float(smoothed_prob_raw)
         perclos = float(perclos_raw) if perclos_raw is not None else 0.0
         eye_close_dur = float(temporal_metrics.get("current_close_duration") or 0.0)
+        head_dev_dur = float(temporal_metrics.get("head_deviation_duration") or 0.0)
         obs_count = int(temporal_metrics.get("observation_count") or 0)
         predicted_label = ml_prediction.get("predicted_label")
+        smoothed_state = temporal_metrics.get("smoothed_state")
 
         min_obs = int(self.policy["min_observations"])
         drowsy_thresh = float(self.policy["drowsy_prob_threshold"])
@@ -150,6 +174,11 @@ class WebWarningManager(WarningManager):
         sustained_req = float(self.policy["sustained_seconds"])
         escalation_req = float(self.policy["warning_escalation_seconds"])
         ack_cooldown = float(self.policy["ack_cooldown_seconds"])
+        recovery_req = max(0.0, float(self.policy["recovery_seconds"]))
+        rec_drowsy_max = float(self.policy["recovery_drowsy_prob_threshold"])
+        rec_perclos_max = float(self.policy["recovery_perclos_threshold"])
+        rec_eye_close_max = float(self.policy["recovery_max_eye_close_seconds"])
+        rec_head_dev_max = float(self.policy["recovery_max_head_dev_seconds"])
 
         # 1. Track sustained high drowsiness (Random Forest Drowsy + smoothed prob >= threshold)
         if predicted_label == "Drowsy" and smoothed_prob_drowsy >= drowsy_thresh:
@@ -193,26 +222,56 @@ class WebWarningManager(WarningManager):
         elif obs_count >= min_obs and sustained_warning_s >= escalation_req:
             triggered_reason = f"Persistent High Fatigue Warning ({sustained_warning_s:.1f}s)"
 
+        # Sustained recovery requires ALL drowsiness/temporal/classification gates to be genuinely alert
+        recovery_eligible = (
+            triggered_reason is None
+            and is_valid
+            and ml_available
+            and predicted_label == "Not Drowsy"
+            and (smoothed_state is None or smoothed_state == "Not Drowsy")
+            and obs_count >= min_obs
+            and base["state"] == "NORMAL"
+            and smoothed_prob_drowsy < rec_drowsy_max
+            and perclos < rec_perclos_max
+            and eye_close_dur <= rec_eye_close_max
+            and head_dev_dur <= rec_head_dev_max
+        )
+
         if triggered_reason is not None:
+            # Critical drowsiness detected: latch warning & reset any partial recovery window
             if not self.emergency_active:
                 self.emergency_active = True
                 self.emergency_started_mono = current_timestamp
                 self.emergency_started_at = time.time()
             self.emergency_reason = triggered_reason
-        elif self.emergency_active and base["state"] == "WARNING":
-            # Critical episode remains active while driver stays in WARNING state
+            self._recovery_started_mono = None
+            self.recovery_in_progress = False
+            self.recovery_elapsed_seconds = 0.0
+            self.recovery_remaining_seconds = 0.0
+        elif self.emergency_active:
+            # Critical warning stays latched until sustained alert recovery completes
             if not self.emergency_reason:
                 self.emergency_reason = base["reason"]
-        else:
-            # Driver recovered below WARNING thresholds -> clear emergency state
-            self.emergency_active = False
-            self.emergency_reason = None
-            self.emergency_started_mono = None
-            self.emergency_started_at = None
-            self.emergency_duration_seconds = 0.0
-            self.acknowledged_until_mono = None
-            self.acknowledged_at = None
-            self.ack_cooldown_remaining_seconds = 0.0
+
+            if recovery_eligible:
+                if self._recovery_started_mono is None:
+                    self._recovery_started_mono = current_timestamp
+                recovery_elapsed = max(0.0, current_timestamp - self._recovery_started_mono)
+                if recovery_elapsed >= recovery_req:
+                    # Genuine sustained recovery achieved -> clear latched critical warning
+                    self._clear_emergency_tracking()
+                else:
+                    self.recovery_in_progress = True
+                    self.recovery_elapsed_seconds = round(recovery_elapsed, 2)
+                    self.recovery_remaining_seconds = round(
+                        max(0.0, recovery_req - recovery_elapsed), 1
+                    )
+            else:
+                # Any drowsiness, advisory/warning metric, eye closure, or ML drowsy frame resets timer
+                self._recovery_started_mono = None
+                self.recovery_in_progress = False
+                self.recovery_elapsed_seconds = 0.0
+                self.recovery_remaining_seconds = 0.0
 
         self.sustained_drowsy_seconds = round(sustained_drowsy_s, 2)
 
@@ -220,6 +279,11 @@ class WebWarningManager(WarningManager):
             self.emergency_duration_seconds = round(
                 max(0.0, current_timestamp - self.emergency_started_mono), 2
             )
+            # Latch WarningManager state to WARNING / CRITICAL so transient Not Drowsy frames never report NORMAL
+            self.current_state = "WARNING"
+            self.reason = self.emergency_reason or base["reason"]
+            effective_state = "WARNING"
+            effective_reason = self.reason
             self.severity = "CRITICAL"
             if (
                 self.acknowledged_until_mono is not None
@@ -236,19 +300,30 @@ class WebWarningManager(WarningManager):
 
             self.emergency_alarm_active = bool(self.enable_audio and not acknowledged)
         else:
+            effective_state = base["state"]
+            effective_reason = base["reason"]
             self.severity = base["state"]
             acknowledged = False
             self.ack_cooldown_remaining_seconds = 0.0
+            self.recovery_in_progress = False
+            self.recovery_elapsed_seconds = 0.0
+            self.recovery_remaining_seconds = 0.0
             self.emergency_alarm_active = False
 
         return {
             **base,
+            "state": effective_state,
+            "reason": effective_reason,
             "severity": self.severity,
             "emergency_active": self.emergency_active,
             "emergency_reason": self.emergency_reason,
             "emergency_started_at": self.emergency_started_at,
             "emergency_duration_seconds": self.emergency_duration_seconds,
             "sustained_drowsy_seconds": self.sustained_drowsy_seconds,
+            "recovery_in_progress": self.recovery_in_progress,
+            "recovery_elapsed_seconds": self.recovery_elapsed_seconds,
+            "recovery_required_seconds": recovery_req,
+            "recovery_remaining_seconds": self.recovery_remaining_seconds,
             "acknowledged": acknowledged,
             "acknowledged_at": self.acknowledged_at if acknowledged else None,
             "ack_cooldown_seconds": ack_cooldown,
@@ -540,6 +615,10 @@ class MonitoringSession:
                     "emergency_started_at": warning_info["emergency_started_at"],
                     "emergency_duration_seconds": warning_info["emergency_duration_seconds"],
                     "sustained_drowsy_seconds": warning_info["sustained_drowsy_seconds"],
+                    "recovery_in_progress": bool(warning_info["recovery_in_progress"]),
+                    "recovery_elapsed_seconds": warning_info["recovery_elapsed_seconds"],
+                    "recovery_required_seconds": warning_info["recovery_required_seconds"],
+                    "recovery_remaining_seconds": warning_info["recovery_remaining_seconds"],
                     "acknowledged": bool(warning_info["acknowledged"]),
                     "acknowledged_at": warning_info["acknowledged_at"],
                     "ack_cooldown_seconds": warning_info["ack_cooldown_seconds"],
