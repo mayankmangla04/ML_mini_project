@@ -105,6 +105,12 @@ export async function resetMonitoringSession(sessionId) {
   });
 }
 
+export async function acknowledgeMonitoringAlarm(sessionId) {
+  return requestJson(`/api/monitor/session/${encodeURIComponent(sessionId)}/acknowledge`, {
+    method: "POST",
+  });
+}
+
 export async function updateMonitoringAudio(sessionId, audioEnabled) {
   return requestJson(`/api/monitor/session/${encodeURIComponent(sessionId)}`, {
     method: "PATCH",

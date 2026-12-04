@@ -1,14 +1,17 @@
 import React, { useState } from "react";
-import { NavLink } from "react-router-dom";
+import { Link, NavLink, useLocation } from "react-router-dom";
 import {
   Activity,
+  BellOff,
   Camera,
   Compass,
   LayoutDashboard,
   MapPin,
   Menu,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
+  Volume2,
   Wallet,
   X,
 } from "lucide-react";
@@ -23,8 +26,28 @@ const NAV_ITEMS = [
   { to: "/budget", label: "Budget Planner", icon: Wallet },
 ];
 
+function formatWarningTime(epochSec) {
+  if (!epochSec) return "Unavailable";
+  try {
+    return new Date(epochSec * 1000).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "Unavailable";
+  }
+}
+
 export default function DashboardLayout({ children }) {
-  const { health, refreshHealth, monitoringState } = usePlatform();
+  const location = useLocation();
+  const {
+    health,
+    refreshHealth,
+    monitoringState,
+    acknowledgeEmergencyAlarm,
+    enableAudioAlertGesture,
+  } = usePlatform();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const isBackendOk = health.data?.status === "ok";
@@ -35,15 +58,38 @@ export default function DashboardLayout({ children }) {
     ? "ML API Online"
     : "API Offline";
 
-  const warningState = monitoringState.telemetry?.warning?.state;
-  const driverTone =
-    warningState === "WARNING"
-      ? "red"
-      : warningState === "ADVISORY"
-      ? "amber"
-      : warningState === "NORMAL"
-      ? "green"
-      : "slate";
+  const telemetry = monitoringState.telemetry;
+  const warning = telemetry?.warning;
+  const warningState = warning?.state;
+  const isCritical = Boolean(
+    monitoringState.active &&
+      (warning?.emergency_active || warning?.severity === "CRITICAL")
+  );
+
+  const driverTone = isCritical
+    ? "red"
+    : warningState === "WARNING"
+    ? "red"
+    : warningState === "ADVISORY"
+    ? "amber"
+    : warningState === "NORMAL"
+    ? "green"
+    : "slate";
+
+  const drowsyProbText =
+    telemetry?.prediction?.is_available &&
+    telemetry?.prediction?.probabilities?.Drowsy != null
+      ? `${telemetry.prediction.probabilities.Drowsy}%`
+      : "Unavailable";
+
+  const perclosText =
+    telemetry?.temporal?.is_valid && telemetry?.temporal?.perclos != null
+      ? `${telemetry.temporal.perclos}%`
+      : "Unavailable";
+
+  const emergencyTimestampText = formatWarningTime(
+    warning?.emergency_started_at || telemetry?.timestamp
+  );
 
   const SidebarContent = (
     <div className="flex h-full flex-col justify-between">
@@ -61,6 +107,9 @@ export default function DashboardLayout({ children }) {
         <nav className="mt-4 space-y-1 px-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
+            const isMonitorNav = item.to === "/monitoring";
+            const alertHighlight = isMonitorNav && isCritical;
+
             return (
               <NavLink
                 key={item.to}
@@ -68,15 +117,27 @@ export default function DashboardLayout({ children }) {
                 end={item.end}
                 onClick={() => setMobileNavOpen(false)}
                 className={({ isActive }) =>
-                  `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
-                    isActive
+                  `flex items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
+                    alertHighlight
+                      ? "border border-rose-500/80 bg-rose-600/25 text-rose-100 shadow-sm shadow-rose-950/60"
+                      : isActive
                       ? "border border-teal-500/30 bg-teal-500/15 text-teal-300"
                       : "border border-transparent text-slate-300 hover:bg-navy-850 hover:text-slate-100"
                   }`
                 }
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span className="flex items-center gap-3">
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${alertHighlight ? "text-rose-300" : ""}`}
+                  />
+                  <span>{item.label}</span>
+                </span>
+                {alertHighlight && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                    <span className="h-1.5 w-1.5 animate-ping rounded-full bg-white" />
+                    ALERT
+                  </span>
+                )}
               </NavLink>
             );
           })}
@@ -143,18 +204,28 @@ export default function DashboardLayout({ children }) {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex items-center justify-between border-b border-slate-800/80 bg-navy-900/90 px-4 py-3 backdrop-blur lg:px-6">
+        <header
+          className={`sticky top-0 z-20 flex items-center justify-between border-b px-4 py-3 backdrop-blur lg:px-6 ${
+            isCritical
+              ? "border-rose-500/60 bg-rose-950/85"
+              : "border-slate-800/80 bg-navy-900/90"
+          }`}
+        >
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation"
-              className="rounded-lg border border-slate-800 p-2 text-slate-300 hover:bg-navy-800 lg:hidden"
+              className={`rounded-lg border p-2 hover:bg-navy-800 lg:hidden ${
+                isCritical
+                  ? "border-rose-400/60 bg-rose-900/60 text-rose-100"
+                  : "border-slate-800 text-slate-300"
+              }`}
             >
               <Menu className="h-4 w-4" />
             </button>
             <div className="flex items-center gap-2 text-xs text-slate-400">
-              <Activity className="h-4 w-4 text-teal-400" />
+              <Activity className={`h-4 w-4 ${isCritical ? "text-rose-400" : "text-teal-400"}`} />
               <span className="hidden sm:inline">Real-Time Driver Fatigue & Route Intelligence</span>
               <span className="sm:hidden font-semibold text-slate-200">DriveGuard AI</span>
             </div>
@@ -163,7 +234,9 @@ export default function DashboardLayout({ children }) {
           <div className="flex items-center gap-2">
             <StatusBadge
               label={
-                monitoringState.active
+                isCritical
+                  ? "CRITICAL: HIGH DROWSINESS"
+                  : monitoringState.active
                   ? `Driver: ${warningState || "ACTIVE"}`
                   : "Monitoring Idle"
               }
@@ -175,6 +248,91 @@ export default function DashboardLayout({ children }) {
             </span>
           </div>
         </header>
+
+        {/* Dashboard-Wide Persistent Emergency Banner across all routes */}
+        {isCritical && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            className="border-b-2 border-rose-500 bg-rose-950/95 px-4 py-3 text-rose-50 shadow-lg shadow-rose-950/60 lg:px-6"
+          >
+            <div className="mx-auto flex max-w-7xl flex-col gap-3 md:flex-row md:items-center md:justify-between">
+              <div className="flex items-start gap-3">
+                <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-rose-400 bg-rose-600 text-white">
+                  <ShieldAlert className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-extrabold uppercase tracking-wide text-white">
+                      HIGH DROWSINESS DETECTED — STOP DRIVING SAFELY
+                    </span>
+                    <span className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
+                      {warning?.acknowledged
+                        ? `ALARM SILENCED (${warning.ack_cooldown_remaining_seconds}s)`
+                        : "EMERGENCY ACTIVE"}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-rose-100">
+                    Pull over at the nearest safe, designated stopping location. Reason:{" "}
+                    <strong>{warning?.emergency_reason || warning?.reason}</strong>
+                  </p>
+                  <p className="mt-1 font-mono text-[11px] text-rose-200/90">
+                    Drowsiness Prob: {drowsyProbText} | PERCLOS: {perclosText} | Triggered:{" "}
+                    {emergencyTimestampText}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {monitoringState.audioEnabled && monitoringState.audioBlocked && (
+                  <button
+                    type="button"
+                    onClick={enableAudioAlertGesture}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/60 bg-amber-500 px-3 py-1.5 text-xs font-semibold text-navy-950 transition hover:bg-amber-400"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                    Enable Audio
+                  </button>
+                )}
+
+                {!warning?.acknowledged ? (
+                  <button
+                    type="button"
+                    onClick={acknowledgeEmergencyAlarm}
+                    disabled={monitoringState.ackBusy}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/40 bg-white px-3 py-1.5 text-xs font-bold text-rose-950 transition hover:bg-rose-100 disabled:opacity-60"
+                  >
+                    <BellOff className="h-3.5 w-3.5" />
+                    Acknowledge Alarm
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-900/70 px-3 py-1.5 text-xs font-semibold text-rose-100">
+                    <BellOff className="h-3.5 w-3.5" />
+                    Silenced ({warning.ack_cooldown_remaining_seconds}s)
+                  </span>
+                )}
+
+                <Link
+                  to="/stops"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/60 bg-rose-800/70 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-700"
+                >
+                  <MapPin className="h-3.5 w-3.5" />
+                  Nearest Stops
+                </Link>
+
+                {location.pathname !== "/monitoring" && (
+                  <Link
+                    to="/monitoring"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/60 bg-navy-950/60 px-3 py-1.5 text-xs font-semibold text-rose-100 transition hover:bg-navy-900"
+                  >
+                    <Camera className="h-3.5 w-3.5" />
+                    Monitor
+                  </Link>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         <main className="flex-1 p-4 lg:p-6">
           <div className="mx-auto max-w-7xl">{children}</div>

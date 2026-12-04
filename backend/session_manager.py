@@ -31,15 +31,269 @@ from src.model_predictor import ModelPredictor
 from src.temporal_monitor import TemporalMonitor
 from src.warning_manager import WarningManager
 
+# Configurable Emergency High-Drowsiness Trigger Policy (can be overridden via env vars)
+EMERGENCY_DROWSY_PROB_THRESHOLD = float(os.getenv("EMERGENCY_DROWSY_PROB_THRESHOLD", "80.0"))
+EMERGENCY_PERCLOS_THRESHOLD = float(os.getenv("EMERGENCY_PERCLOS_THRESHOLD", "45.0"))
+EMERGENCY_EYE_CLOSE_SECONDS = float(os.getenv("EMERGENCY_EYE_CLOSE_SECONDS", "2.5"))
+EMERGENCY_SUSTAINED_SECONDS = float(os.getenv("EMERGENCY_SUSTAINED_SECONDS", "2.5"))
+EMERGENCY_WARNING_ESCALATION_SECONDS = float(os.getenv("EMERGENCY_WARNING_ESCALATION_SECONDS", "5.0"))
+EMERGENCY_MIN_OBSERVATIONS = int(os.getenv("EMERGENCY_MIN_OBSERVATIONS", "5"))
+EMERGENCY_ACK_COOLDOWN_SECONDS = float(os.getenv("EMERGENCY_ACK_COOLDOWN_SECONDS", "15.0"))
+
+
+def get_default_emergency_policy() -> Dict[str, Any]:
+    return {
+        "drowsy_prob_threshold": EMERGENCY_DROWSY_PROB_THRESHOLD,
+        "perclos_threshold": EMERGENCY_PERCLOS_THRESHOLD,
+        "eye_close_seconds": EMERGENCY_EYE_CLOSE_SECONDS,
+        "sustained_seconds": EMERGENCY_SUSTAINED_SECONDS,
+        "warning_escalation_seconds": EMERGENCY_WARNING_ESCALATION_SECONDS,
+        "min_observations": EMERGENCY_MIN_OBSERVATIONS,
+        "ack_cooldown_seconds": EMERGENCY_ACK_COOLDOWN_SECONDS,
+    }
+
 
 class WebWarningManager(WarningManager):
     """
     Reuses WarningManager thresholds and cooldown logic for web sessions without
     invoking desktop winsound.Beep on the server; clients play audio alerts via Web Audio.
+    Extends WarningManager with sustained high-drowsiness emergency severity and
+    acknowledgement cooldown tracking without altering ML predictions or PERCLOS.
     """
+
+    def __init__(
+        self,
+        enable_audio: bool = True,
+        cooldown_seconds: float = WARNING_COOLDOWN_SECONDS,
+        emergency_policy: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(enable_audio=enable_audio, cooldown_seconds=cooldown_seconds)
+        self.policy = {**get_default_emergency_policy(), **(emergency_policy or {})}
+        self._high_drowsy_since_mono: Optional[float] = None
+        self._high_perclos_since_mono: Optional[float] = None
+        self._warning_since_mono: Optional[float] = None
+
+        self.severity: str = "UNAVAILABLE"
+        self.emergency_active: bool = False
+        self.emergency_reason: Optional[str] = None
+        self.emergency_started_mono: Optional[float] = None
+        self.emergency_started_at: Optional[float] = None
+        self.emergency_duration_seconds: float = 0.0
+        self.sustained_drowsy_seconds: float = 0.0
+        self.acknowledged_until_mono: Optional[float] = None
+        self.acknowledged_at: Optional[float] = None
+        self.ack_cooldown_remaining_seconds: float = 0.0
+        self.emergency_alarm_active: bool = False
 
     def _play_alert_sound_async(self, frequency=1200, duration=350):
         return
+
+    def _clear_emergency_tracking(self):
+        self._high_drowsy_since_mono = None
+        self._high_perclos_since_mono = None
+        self._warning_since_mono = None
+        self.emergency_active = False
+        self.emergency_reason = None
+        self.emergency_started_mono = None
+        self.emergency_started_at = None
+        self.emergency_duration_seconds = 0.0
+        self.sustained_drowsy_seconds = 0.0
+        self.acknowledged_until_mono = None
+        self.acknowledged_at = None
+        self.ack_cooldown_remaining_seconds = 0.0
+        self.emergency_alarm_active = False
+
+    def update(self, temporal_metrics, ml_prediction, current_timestamp=None):
+        if current_timestamp is None:
+            current_timestamp = time.perf_counter()
+
+        is_valid = bool(temporal_metrics and temporal_metrics.get("is_valid", False))
+        ml_available = bool(ml_prediction and ml_prediction.get("is_available", False))
+        raw_probs = ml_prediction.get("probabilities", {}) if ml_prediction else {}
+        smoothed_prob_raw = temporal_metrics.get("smoothed_prob_drowsy") if temporal_metrics else None
+        perclos_raw = temporal_metrics.get("perclos") if temporal_metrics else None
+
+        if not is_valid or not ml_available or smoothed_prob_raw is None or "Drowsy" not in raw_probs:
+            self._clear_emergency_tracking()
+            self.current_state = "UNAVAILABLE"
+            self.reason = "Observation Unavailable"
+            self.severity = "UNAVAILABLE"
+            return {
+                "state": self.current_state,
+                "reason": self.reason,
+                "audio_played": False,
+                "severity": self.severity,
+                "emergency_active": False,
+                "emergency_reason": None,
+                "emergency_started_at": None,
+                "emergency_duration_seconds": 0.0,
+                "sustained_drowsy_seconds": 0.0,
+                "acknowledged": False,
+                "acknowledged_at": None,
+                "ack_cooldown_seconds": float(self.policy["ack_cooldown_seconds"]),
+                "ack_cooldown_remaining_seconds": 0.0,
+                "emergency_alarm_active": False,
+            }
+
+        base = super().update(temporal_metrics, ml_prediction, current_timestamp)
+
+        smoothed_prob_drowsy = float(smoothed_prob_raw)
+        perclos = float(perclos_raw) if perclos_raw is not None else 0.0
+        eye_close_dur = float(temporal_metrics.get("current_close_duration") or 0.0)
+        obs_count = int(temporal_metrics.get("observation_count") or 0)
+        predicted_label = ml_prediction.get("predicted_label")
+
+        min_obs = int(self.policy["min_observations"])
+        drowsy_thresh = float(self.policy["drowsy_prob_threshold"])
+        perclos_thresh = float(self.policy["perclos_threshold"])
+        eye_close_thresh = float(self.policy["eye_close_seconds"])
+        sustained_req = float(self.policy["sustained_seconds"])
+        escalation_req = float(self.policy["warning_escalation_seconds"])
+        ack_cooldown = float(self.policy["ack_cooldown_seconds"])
+
+        # 1. Track sustained high drowsiness (Random Forest Drowsy + smoothed prob >= threshold)
+        if predicted_label == "Drowsy" and smoothed_prob_drowsy >= drowsy_thresh:
+            if self._high_drowsy_since_mono is None:
+                self._high_drowsy_since_mono = current_timestamp
+            sustained_drowsy_s = current_timestamp - self._high_drowsy_since_mono
+        else:
+            self._high_drowsy_since_mono = None
+            sustained_drowsy_s = 0.0
+
+        # 2. Track sustained high PERCLOS while WarningManager is already in WARNING
+        if base["state"] == "WARNING" and perclos >= perclos_thresh:
+            if self._high_perclos_since_mono is None:
+                self._high_perclos_since_mono = current_timestamp
+            sustained_perclos_s = current_timestamp - self._high_perclos_since_mono
+        else:
+            self._high_perclos_since_mono = None
+            sustained_perclos_s = 0.0
+
+        # 3. Track persistent WARNING state duration for escalation
+        if base["state"] == "WARNING":
+            if self._warning_since_mono is None:
+                self._warning_since_mono = current_timestamp
+            sustained_warning_s = current_timestamp - self._warning_since_mono
+        else:
+            self._warning_since_mono = None
+            sustained_warning_s = 0.0
+
+        # Evaluate validated critical trigger conditions (prevents single-frame spike false alarms)
+        triggered_reason: Optional[str] = None
+        if eye_close_dur >= eye_close_thresh:
+            triggered_reason = f"Critical Sustained Eye Closure ({eye_close_dur:.1f}s)"
+        elif obs_count >= min_obs and sustained_drowsy_s >= sustained_req:
+            triggered_reason = (
+                f"Sustained High Drowsiness ({smoothed_prob_drowsy:.1f}% for {sustained_drowsy_s:.1f}s)"
+            )
+        elif obs_count >= min_obs and sustained_perclos_s >= sustained_req:
+            triggered_reason = (
+                f"Sustained Critical PERCLOS ({perclos:.1f}% for {sustained_perclos_s:.1f}s)"
+            )
+        elif obs_count >= min_obs and sustained_warning_s >= escalation_req:
+            triggered_reason = f"Persistent High Fatigue Warning ({sustained_warning_s:.1f}s)"
+
+        if triggered_reason is not None:
+            if not self.emergency_active:
+                self.emergency_active = True
+                self.emergency_started_mono = current_timestamp
+                self.emergency_started_at = time.time()
+            self.emergency_reason = triggered_reason
+        elif self.emergency_active and base["state"] == "WARNING":
+            # Critical episode remains active while driver stays in WARNING state
+            if not self.emergency_reason:
+                self.emergency_reason = base["reason"]
+        else:
+            # Driver recovered below WARNING thresholds -> clear emergency state
+            self.emergency_active = False
+            self.emergency_reason = None
+            self.emergency_started_mono = None
+            self.emergency_started_at = None
+            self.emergency_duration_seconds = 0.0
+            self.acknowledged_until_mono = None
+            self.acknowledged_at = None
+            self.ack_cooldown_remaining_seconds = 0.0
+
+        self.sustained_drowsy_seconds = round(sustained_drowsy_s, 2)
+
+        if self.emergency_active and self.emergency_started_mono is not None:
+            self.emergency_duration_seconds = round(
+                max(0.0, current_timestamp - self.emergency_started_mono), 2
+            )
+            self.severity = "CRITICAL"
+            if (
+                self.acknowledged_until_mono is not None
+                and current_timestamp < self.acknowledged_until_mono
+            ):
+                acknowledged = True
+                self.ack_cooldown_remaining_seconds = round(
+                    max(0.0, self.acknowledged_until_mono - current_timestamp), 1
+                )
+            else:
+                self.acknowledged_until_mono = None
+                self.ack_cooldown_remaining_seconds = 0.0
+                acknowledged = False
+
+            self.emergency_alarm_active = bool(self.enable_audio and not acknowledged)
+        else:
+            self.severity = base["state"]
+            acknowledged = False
+            self.ack_cooldown_remaining_seconds = 0.0
+            self.emergency_alarm_active = False
+
+        return {
+            **base,
+            "severity": self.severity,
+            "emergency_active": self.emergency_active,
+            "emergency_reason": self.emergency_reason,
+            "emergency_started_at": self.emergency_started_at,
+            "emergency_duration_seconds": self.emergency_duration_seconds,
+            "sustained_drowsy_seconds": self.sustained_drowsy_seconds,
+            "acknowledged": acknowledged,
+            "acknowledged_at": self.acknowledged_at if acknowledged else None,
+            "ack_cooldown_seconds": ack_cooldown,
+            "ack_cooldown_remaining_seconds": self.ack_cooldown_remaining_seconds,
+            "emergency_alarm_active": self.emergency_alarm_active,
+        }
+
+    def acknowledge(self, current_timestamp: Optional[float] = None) -> Dict[str, Any]:
+        """
+        Silences the current emergency alarm for ack_cooldown_seconds without altering
+        the ML prediction, PERCLOS, or clearing an active critical warning state.
+        """
+        if current_timestamp is None:
+            current_timestamp = time.perf_counter()
+
+        ack_cooldown = float(self.policy["ack_cooldown_seconds"])
+        if not self.emergency_active:
+            return {
+                "acknowledged": False,
+                "acknowledged_at": None,
+                "ack_cooldown_seconds": ack_cooldown,
+                "ack_cooldown_remaining_seconds": 0.0,
+                "warning_state": self.current_state,
+                "severity": self.severity,
+                "emergency_active": False,
+                "emergency_alarm_active": False,
+            }
+
+        self.acknowledged_until_mono = current_timestamp + ack_cooldown
+        self.acknowledged_at = time.time()
+        self.ack_cooldown_remaining_seconds = round(ack_cooldown, 1)
+        self.emergency_alarm_active = False
+
+        return {
+            "acknowledged": True,
+            "acknowledged_at": self.acknowledged_at,
+            "ack_cooldown_seconds": ack_cooldown,
+            "ack_cooldown_remaining_seconds": self.ack_cooldown_remaining_seconds,
+            "warning_state": self.current_state,
+            "severity": self.severity,
+            "emergency_active": self.emergency_active,
+            "emergency_reason": self.emergency_reason,
+            "emergency_started_at": self.emergency_started_at,
+            "emergency_alarm_active": False,
+        }
 
 
 class SharedMLResources:
@@ -181,6 +435,20 @@ class MonitoringSession:
     def set_audio_enabled(self, enabled: bool):
         with self.lock:
             self.warning_manager.set_audio_enabled(enabled)
+            if self.warning_manager.emergency_active:
+                ack_until = self.warning_manager.acknowledged_until_mono
+                still_acked = ack_until is not None and time.perf_counter() < ack_until
+                if not still_acked:
+                    self.warning_manager.acknowledged_until_mono = None
+                self.warning_manager.emergency_alarm_active = bool(enabled and not still_acked)
+
+    def acknowledge_alarm(self) -> Dict[str, Any]:
+        with self.lock:
+            result = self.warning_manager.acknowledge(time.perf_counter())
+            return {
+                "session_id": self.session_id,
+                **result,
+            }
 
     def process_frame(self, frame_bgr: np.ndarray, mirror: bool = False) -> Dict[str, Any]:
         if mirror:
@@ -263,9 +531,20 @@ class MonitoringSession:
                 "temporal": temporal_metrics,
                 "warning": {
                     "state": warning_info["state"],
+                    "severity": warning_info["severity"],
                     "reason": warning_info["reason"],
                     "audio_alert": bool(warning_info["audio_played"]),
                     "audio_enabled": bool(self.warning_manager.enable_audio),
+                    "emergency_active": bool(warning_info["emergency_active"]),
+                    "emergency_reason": warning_info["emergency_reason"],
+                    "emergency_started_at": warning_info["emergency_started_at"],
+                    "emergency_duration_seconds": warning_info["emergency_duration_seconds"],
+                    "sustained_drowsy_seconds": warning_info["sustained_drowsy_seconds"],
+                    "acknowledged": bool(warning_info["acknowledged"]),
+                    "acknowledged_at": warning_info["acknowledged_at"],
+                    "ack_cooldown_seconds": warning_info["ack_cooldown_seconds"],
+                    "ack_cooldown_remaining_seconds": warning_info["ack_cooldown_remaining_seconds"],
+                    "emergency_alarm_active": bool(warning_info["emergency_alarm_active"]),
                 },
             }
 

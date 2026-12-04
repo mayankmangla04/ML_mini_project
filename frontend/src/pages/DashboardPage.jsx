@@ -69,7 +69,12 @@ export default function DashboardPage() {
   };
 
   const telemetry = monitoringState.telemetry;
-  const warningState = telemetry?.warning?.state || "IDLE";
+  const warning = telemetry?.warning;
+  const isCritical = Boolean(
+    monitoringState.active &&
+      (warning?.emergency_active || warning?.severity === "CRITICAL")
+  );
+  const warningState = isCritical ? "CRITICAL" : warning?.state || "IDLE";
   const currentRouteSig = buildRouteSignature(routeState.data);
   const activeStops =
     stopsState.data && stopsState.routeSignature === currentRouteSig ? stopsState.data : null;
@@ -111,12 +116,12 @@ export default function DashboardPage() {
           value={monitoringState.active ? warningState : "Idle"}
           subtext={
             monitoringState.active
-              ? telemetry?.warning?.reason || "Session active"
+              ? warning?.emergency_reason || warning?.reason || "Session active"
               : "Start camera on Live Monitoring to stream frames"
           }
           icon={Camera}
-          badgeLabel={monitoringState.active ? "LIVE" : "STANDBY"}
-          badgeTone={monitoringState.active ? "teal" : "slate"}
+          badgeLabel={isCritical ? "CRITICAL" : monitoringState.active ? "LIVE" : "STANDBY"}
+          badgeTone={isCritical ? "red" : monitoringState.active ? "teal" : "slate"}
           mono={false}
         />
 

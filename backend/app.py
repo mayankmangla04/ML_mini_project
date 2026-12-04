@@ -156,6 +156,15 @@ def reset_monitoring_session(session_id: str):
     return {"session_id": session_id, "status": "reset"}
 
 
+@app.post("/api/monitor/session/{session_id}/acknowledge")
+def acknowledge_monitoring_alarm(session_id: str):
+    manager: SessionManager = app.state.session_manager
+    session = manager.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Monitoring session not found.")
+    return session.acknowledge_alarm()
+
+
 @app.patch("/api/monitor/session/{session_id}")
 def update_monitoring_session(session_id: str, payload: UpdateSessionRequest):
     manager: SessionManager = app.state.session_manager
@@ -249,6 +258,10 @@ async def monitor_websocket(websocket: WebSocket, session_id: str):
                     await websocket.send_json(
                         {"type": "audio_ack", "session_id": session_id, "audio_enabled": enabled}
                     )
+                    continue
+                if msg_type == "acknowledge":
+                    ack_info = session.acknowledge_alarm()
+                    await websocket.send_json({"type": "acknowledge_ack", **ack_info})
                     continue
 
                 image_b64 = data.get("image_base64")
