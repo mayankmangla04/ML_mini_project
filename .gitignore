@@ -32,3 +32,13 @@ dataset/
 *.log
 scratch/
 .system_generated/
+
+# Frontend Dependencies, Build & Local Env
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+.env
+.env.local
+.env.*.local
+!.env.example

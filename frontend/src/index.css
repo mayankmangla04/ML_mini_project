@@ -1,0 +1,33 @@
+@import "leaflet/dist/leaflet.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #070b14;
+    color: #f1f5f9;
+  }
+}
+
+/* Dark theme Leaflet overrides */
+.leaflet-container {
+  background-color: #0c1220;
+  font-family: inherit;
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background-color: #111a2b;
+  color: #f1f5f9;
+  border: 1px solid #1e293b;
+}
+
+.leaflet-control-attribution {
+  background: rgba(12, 18, 32, 0.8) !important;
+  color: #94a3b8 !important;
+}
+
+.leaflet-control-attribution a {
+  color: #2dd4bf !important;
+}

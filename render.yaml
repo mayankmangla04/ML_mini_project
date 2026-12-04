@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: driver-safety-api
+    runtime: python
+    plan: free
+    buildCommand: >-
+      pip install --upgrade pip &&
+      pip install -r backend/requirements.txt &&
+      pip uninstall -y opencv-contrib-python opencv-python &&
+      pip install --no-deps --force-reinstall opencv-contrib-python-headless
+    startCommand: uvicorn backend.app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: ALLOWED_ORIGINS
+        value: https://your-vercel-app.vercel.app,http://localhost:5173,http://127.0.0.1:5173
+      - key: ALLOWED_ORIGIN_REGEX
+        value: ""
+      - key: SESSION_TTL_SECONDS
+        value: "1800"
+      - key: MAX_FRAME_BYTES
+        value: "2097152"
